@@ -21,6 +21,9 @@ W_TURN_HEAVY, W_TURN_MID = -1, 0
 W_BUY_UP, W_BUY_DOWN = 0, 0      # 買い残の増減: 初回の検証で期待と逆向きだったため、いったん0
 W_DEADLINE, W_DC = -1, -1
 WATCH_MIN = 20.0   # 年末の拾い候補ウォッチに入れる信用残合計（億円）
+# 買い残の直近ピーク比（列として記録するだけで、点数・判定には影響しません）
+PEAK_WIN = 20      # 何申込日分さかのぼってピークを探すか
+PEAK_MIN = 5       # ピーク比を出すのに必要な最低の申込日数（これ未満の日は空欄）
 
 def num(s):
     s = s.strip()
@@ -115,6 +118,14 @@ def add_flags(res):
     res["dc_near"] = (res.ma50 > res.ma200) & ((res.ma50 / res.ma200 - 1) < DC_GAP) & (res.ma50 < res.ma50_prev)
     return res
 
+def peak_band(x):
+    """買い残ピーク比（%）を検証用の帯に分ける。0%に近いほどピーク付近、マイナスが大きいほどピークから減っている"""
+    if x is None or pd.isna(x): return None
+    if x > -5: return "1:ピーク付近(-5%以内)"
+    if x > -15: return "2:-5〜-15%"
+    if x > -30: return "3:-15〜-30%"
+    return "4:-30%超減"
+
 def score_v2(r):
     adj = 0
     adj += {"増加": W_BUY_UP, "減少": W_BUY_DOWN}.get(r["buy_trend"], 0)
@@ -137,10 +148,12 @@ def build(df, tdf, th):
 
 COLS = ["code", "name", "market", "score", "verdict", "position", "ratio", "buy_oku", "sell_oku", "total_oku",
         "price", "ma25", "ma50", "ma75", "ma100", "ma200", "months_from_high",
-        "buy_chg_used", "buy_trend", "turn_days", "turn_level", "deadline_near", "lt_gc", "dc_near", "score_v2", "verdict_v2"]
+        "buy_chg_used", "buy_trend", "turn_days", "turn_level", "deadline_near", "lt_gc", "dc_near", "score_v2", "verdict_v2",
+        "buy_vs_peak"]
 JP = ["コード", "名称", "市場", "スコア", "判定", "位置づけ", "信用倍率", "買い残(億円)", "売り残(億円)", "信用残合計(億円)",
       "株価", "25日線", "50日線", "75日線", "100日線", "200日線", "高値からの月数",
-      "買い残変化(%)", "買い残の動き", "回転日数", "回転", "半年期限接近", "長期GC数(0-3)", "DC接近", "スコアv2", "判定v2"]
+      "買い残変化(%)", "買い残の動き", "回転日数", "回転", "半年期限接近", "長期GC数(0-3)", "DC接近", "スコアv2", "判定v2",
+      "買い残ピーク比(%)"]
 
 def norm(df):
     df = df.copy()
@@ -215,7 +228,7 @@ def summarize(fw, col):
 
 def flag_summary(fw):
     rows = []
-    for col in ["買い残の動き", "回転", "半年期限接近", "DC接近", "長期GC数"]:
+    for col in ["買い残の動き", "回転", "半年期限接近", "DC接近", "長期GC数", "買い残ピーク帯"]:
         for v, g in fw.groupby(col):
             rows.append({"フラグ": col, "値": v, **agg(g)})
     return pd.DataFrame(rows)
@@ -233,6 +246,15 @@ def process(parsed, prices, bench):
             prev = parsed[dates[max(0, i - 4)]][["code", "buy_sh"]].rename(columns={"buy_sh": "prev_buy"})
             df = df.merge(prev, on="code", how="left")
             df["buy_chg_5d"] = np.where(df.prev_buy > 0, (df.buy_sh / df.prev_buy - 1) * 100, np.nan)
+        # 買い残の直近ピーク比: 直近PEAK_WIN申込日の買い残株数の最大値に対する、その日の買い残の増減（%）
+        # 0%はピークと同じ水準、-30%はピークから3割減。さかのぼれる日数がPEAK_MIN未満の日は空欄
+        win = dates[max(0, i - PEAK_WIN + 1): i + 1]
+        if len(win) >= PEAK_MIN:
+            peak = pd.concat([parsed[d][["code", "buy_sh"]] for d in win]).groupby("code").buy_sh.max().rename("peak_buy_sh")
+            df = df.merge(peak, on="code", how="left")
+            df["buy_vs_peak"] = np.where(df.peak_buy_sh > 0, (df.buy_sh / df.peak_buy_sh - 1) * 100, np.nan)
+        else:
+            df["buy_vs_peak"] = np.nan
         df = df[(df.buy_oku + df.sell_oku) >= FETCH_MIN].reset_index(drop=True)
         ts = pd.Timestamp(date)
         rows = []
@@ -256,7 +278,8 @@ def process(parsed, prices, bench):
             if f:
                 fw_rows.append(dict(日付=date, コード=r.code, 名称=r.name, 判定=r.verdict, スコア=r.score, 判定v2=r.verdict_v2, スコアv2=r.score_v2,
                                     買い残の動き=r.buy_trend, 回転=r.turn_level, 半年期限接近=bool(r.deadline_near),
-                                    DC接近=bool(r.dc_near), 長期GC数=int(r.lt_gc), **f))
+                                    DC接近=bool(r.dc_near), 長期GC数=int(r.lt_gc),
+                                    買い残ピーク比=r.buy_vs_peak, 買い残ピーク帯=peak_band(r.buy_vs_peak), **f))
         latest = (date, res, table, sell_total, buy_total, th, vc, len(df))
     if latest is None: sys.exit("結果を作れませんでした")
     date, res, table, sell_total, buy_total, th, vc, nfetch = latest
@@ -264,8 +287,8 @@ def process(parsed, prices, bench):
     pd.DataFrame(logs).to_csv("history/summary_log.csv", index=False, encoding="utf-8-sig")
     # 年末の拾い候補ウォッチ（今は回避。投げ売りが出た後に再点検する銘柄）
     w = res[(res.verdict == "回避・戻り売り") & (res.total_oku >= WATCH_MIN)].sort_values("buy_oku", ascending=False)
-    wt = w[["code", "name", "market", "score", "ratio", "buy_oku", "sell_oku", "price", "months_from_high", "turn_days", "buy_trend"]].round(2)
-    wt.columns = ["コード", "名称", "市場", "スコア", "信用倍率", "買い残(億円)", "売り残(億円)", "株価", "高値からの月数", "回転日数", "買い残の動き"]
+    wt = w[["code", "name", "market", "score", "ratio", "buy_oku", "sell_oku", "price", "months_from_high", "turn_days", "buy_trend", "buy_vs_peak"]].round(2)
+    wt.columns = ["コード", "名称", "市場", "スコア", "信用倍率", "買い残(億円)", "売り残(億円)", "株価", "高値からの月数", "回転日数", "買い残の動き", "買い残ピーク比(%)"]
     wt.to_csv("history/watchlist_latest.csv", index=False, encoding="utf-8-sig")
     with open("summary.txt", "w", encoding="utf-8") as f:
         f.write(f"最新の申込日: {date}\n普通株 信用売り残 {sell_total:.0f}億円 / 買い残 {buy_total:.0f}億円 / 倍率 {buy_total/sell_total:.2f}\n")
