@@ -2,7 +2,7 @@ import datetime, glob, os, re, subprocess, sys, time
 import numpy as np
 import pandas as pd
 
-SELL_TH = 8000     # 売り残の枯渇ライン（億円）
+SELL_TH = 6300     # 売り残の枯渇ライン（億円）
 FETCH_MIN = 1.0    # 株価を取得する最小の信用残合計（億円）
 LIQ_MIN = 10.0     # 判定の対象にする信用残合計（億円）。これ未満は「対象外（信用残小）」
 CHUNK = 150
