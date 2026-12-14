@@ -2,7 +2,7 @@ import datetime, glob, os, re, subprocess, sys, time
 import numpy as np
 import pandas as pd
 
-SELL_TH = 6300     # 売り残の枯渇ライン（億円）
+SELL_TH = 8000     # 売り残の枯渇ライン（億円）。全銘柄の合計で、配信の8,000億円と同じ基準（読み飛ばしを直したため、換算は不要）
 FETCH_MIN = 1.0    # 株価を取得する最小の信用残合計（億円）
 LIQ_MIN = 10.0     # 判定の対象にする信用残合計（億円）。これ未満は「対象外（信用残小）」
 CHUNK = 150
@@ -42,23 +42,32 @@ def parse_pdf(path):
             if key not in line: continue
             head, tail = line.split(key, 1)
             f = [x for x in re.split(r"\s{2,}", tail.strip()) if x]
-            m = re.search(r"(?<![0-9A-Z])(\d{4}[0-9A-Z])(?![0-9A-Z])", head)
-            if not m or len(f) < 14: continue
-            parts = [x for x in re.split(r"\s{2,}", head.strip()) if x]
-            r = R.setdefault(m.group(1), {})
-            if tag == "sh":
-                r["name"] = parts[1].replace(" 普通株式", "") if len(parts) > 1 else ""
-                mk = next((re.match(r"(プライム|スタンダード|グロース)", p) for p in parts if re.match(r"(プライム|スタンダード|グロース)", p)), None)
-                r["mk"] = mk.group(1) if mk else ""
+            # コードは、ISIN（国コード2文字＋英数字9桁＋数字1桁。外国会社はJP以外）の直前の5桁。英数字コード（285Aなど）にも対応。英語名の誤検出を避けるため、最後に見つかったものを使う
+            ms = list(re.finditer(r"(?<![0-9A-Z])([0-9A-Z]{5})\s+[A-Z]{2}[0-9A-Z]{9}[0-9](?![0-9A-Z])", head))
+            if not ms or len(f) < 14: continue
+            r = R.setdefault(ms[-1].group(1), {})
+            r["heads"] = r.get("heads", "") + " " + head
+            if tag == "sh": r["head"] = head
             r[tag] = [num(x) for x in f[:14]]
     rows = []
     for c, r in R.items():
-        if not r.get("mk") or "sh" not in r or "val" not in r: continue
+        if "sh" not in r or "val" not in r: continue
+        h = r["heads"]
+        # 株式の市場銘柄だけを対象にする（ETF・REITなどの「投信等」は除く）。銘柄名と市場名の並びは問わない
+        if "投信等" in h: continue
+        mk = re.search(r"(?<!\S)(プライム|スタンダード|グロース)(?=\s|$|普通株式|優先株式)", h)   # 銘柄名の一部（〜スタンダードなど）と区別する
+        if not mk: continue
         s, v = r["sh"], r["val"]
         sell, buy = s[0] or 0, s[3] or 0
         bchg = s[4] or 0
-        rows.append(dict(code=c[:4] if c[4] == "0" else c, name=r["name"], market=r["mk"],
+        sell_s, buy_s = s[8] or 0, s[12] or 0   # 制度信用の売り残・買い残（株数）
+        name = re.split(r"\s(?:普通株式|優先株式|プライム|スタンダード|グロース)(?=\s|$|普通株式|優先株式)", re.sub(r"^\s*[AJKBMCTF]\s+", "", r.get("head", "")))[0].strip()
+        if not name:
+            parts = [x for x in re.split(r"\s{2,}", r.get("head", "").strip()) if x]
+            name = parts[1].replace(" 普通株式", "") if len(parts) > 1 else ""
+        rows.append(dict(code=c[:4] if c[4] == "0" else c, name=name, market=mk.group(1),
                          ratio=(buy / sell if sell > 0 else 99.0),
+                         ratio_sei=(buy_s / sell_s if sell_s > 0 else (99.0 if buy_s > 0 else np.nan)),
                          buy_oku=(v[3] or 0) / 1e8, sell_oku=(v[0] or 0) / 1e8,
                          buy_sh=buy, buy_chg_1d=(bchg / (buy - bchg) * 100 if buy - bchg > 0 else np.nan)))
     return pd.DataFrame(rows)
@@ -126,6 +135,15 @@ def peak_band(x):
     if x > -30: return "3:-15〜-30%"
     return "4:-30%超減"
 
+def sei_band(x):
+    """制度信用倍率（買い残÷売り残）を検証用の帯に分ける。1倍未満は売りのほうが多い（踏み上げが入りやすい）"""
+    if x is None or pd.isna(x): return None
+    if x < 1: return "1:1倍未満"
+    if x < 3: return "2:1〜3倍"
+    if x < 5: return "3:3〜5倍"
+    if x < 10: return "4:5〜10倍"
+    return "5:10倍以上"
+
 def score_v2(r):
     adj = 0
     adj += {"増加": W_BUY_UP, "減少": W_BUY_DOWN}.get(r["buy_trend"], 0)
@@ -149,11 +167,11 @@ def build(df, tdf, th):
 COLS = ["code", "name", "market", "score", "verdict", "position", "ratio", "buy_oku", "sell_oku", "total_oku",
         "price", "ma25", "ma50", "ma75", "ma100", "ma200", "months_from_high",
         "buy_chg_used", "buy_trend", "turn_days", "turn_level", "deadline_near", "lt_gc", "dc_near", "score_v2", "verdict_v2",
-        "buy_vs_peak"]
+        "buy_vs_peak", "ratio_sei"]
 JP = ["コード", "名称", "市場", "スコア", "判定", "位置づけ", "信用倍率", "買い残(億円)", "売り残(億円)", "信用残合計(億円)",
       "株価", "25日線", "50日線", "75日線", "100日線", "200日線", "高値からの月数",
       "買い残変化(%)", "買い残の動き", "回転日数", "回転", "半年期限接近", "長期GC数(0-3)", "DC接近", "スコアv2", "判定v2",
-      "買い残ピーク比(%)"]
+      "買い残ピーク比(%)", "制度信用倍率"]
 
 def norm(df):
     df = df.copy()
@@ -228,7 +246,7 @@ def summarize(fw, col):
 
 def flag_summary(fw):
     rows = []
-    for col in ["買い残の動き", "回転", "半年期限接近", "DC接近", "長期GC数", "買い残ピーク帯"]:
+    for col in ["買い残の動き", "回転", "半年期限接近", "DC接近", "長期GC数", "買い残ピーク帯", "制度信用倍率帯"]:
         for v, g in fw.groupby(col):
             rows.append({"フラグ": col, "値": v, **agg(g)})
     return pd.DataFrame(rows)
@@ -279,7 +297,8 @@ def process(parsed, prices, bench):
                 fw_rows.append(dict(日付=date, コード=r.code, 名称=r.name, 判定=r.verdict, スコア=r.score, 判定v2=r.verdict_v2, スコアv2=r.score_v2,
                                     買い残の動き=r.buy_trend, 回転=r.turn_level, 半年期限接近=bool(r.deadline_near),
                                     DC接近=bool(r.dc_near), 長期GC数=int(r.lt_gc),
-                                    買い残ピーク比=r.buy_vs_peak, 買い残ピーク帯=peak_band(r.buy_vs_peak), **f))
+                                    買い残ピーク比=r.buy_vs_peak, 買い残ピーク帯=peak_band(r.buy_vs_peak),
+                                    制度信用倍率=r.ratio_sei, 制度信用倍率帯=sei_band(r.ratio_sei), **f))
         latest = (date, res, table, sell_total, buy_total, th, vc, len(df))
     if latest is None: sys.exit("結果を作れませんでした")
     date, res, table, sell_total, buy_total, th, vc, nfetch = latest
