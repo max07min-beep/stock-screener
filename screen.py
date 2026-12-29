@@ -24,6 +24,12 @@ WATCH_MIN = 20.0   # 年末の拾い候補ウォッチに入れる信用残合�
 # 買い残の直近ピーク比（列として記録するだけで、点数・判定には影響しません）
 PEAK_WIN = 20      # 何申込日分さかのぼってピークを探すか
 PEAK_MIN = 5       # ピーク比を出すのに必要な最低の申込日数（これ未満の日は空欄）
+# クロス疑い（列として記録するだけで、点数・判定・SELL_THには影響しません）
+# 優待・配当の権利取りで、現物買いと信用売りを組み合わせる取引（クロス）は、売り残を一時的にふくらませる。
+# その疑いがある銘柄: 売り残が CROSS_WIN 申込日前より CROSS_PCT %以上、かつ CROSS_MIN_OKU 億円以上増えた銘柄
+CROSS_WIN = 5
+CROSS_PCT = 30.0
+CROSS_MIN_OKU = 3.0
 
 def num(s):
     s = s.strip()
@@ -127,6 +133,18 @@ def add_flags(res):
     res["dc_near"] = (res.ma50 > res.ma200) & ((res.ma50 / res.ma200 - 1) < DC_GAP) & (res.ma50 < res.ma50_prev)
     return res
 
+def add_cross(df, prev):
+    """売り残が prev（CROSS_WIN申込日前）より急に増えた銘柄に印を付ける。prev が None の日は、印なし・増減は空欄"""
+    if prev is None:
+        df["sell_chg_oku"] = np.nan
+        df["cross_flag"] = False
+        return df
+    pv = prev[["code", "sell_oku"]].rename(columns={"sell_oku": "prev_sell"})
+    df = df.merge(pv, on="code", how="left")
+    df["sell_chg_oku"] = df.sell_oku - df.prev_sell
+    df["cross_flag"] = (df.sell_chg_oku >= CROSS_MIN_OKU) & (df.sell_oku >= df.prev_sell.clip(lower=0.1) * (1 + CROSS_PCT / 100))
+    return df
+
 def peak_band(x):
     """買い残ピーク比（%）を検証用の帯に分ける。0%に近いほどピーク付近、マイナスが大きいほどピークから減っている"""
     if x is None or pd.isna(x): return None
@@ -167,11 +185,11 @@ def build(df, tdf, th):
 COLS = ["code", "name", "market", "score", "verdict", "position", "ratio", "buy_oku", "sell_oku", "total_oku",
         "price", "ma25", "ma50", "ma75", "ma100", "ma200", "months_from_high",
         "buy_chg_used", "buy_trend", "turn_days", "turn_level", "deadline_near", "lt_gc", "dc_near", "score_v2", "verdict_v2",
-        "buy_vs_peak", "ratio_sei"]
+        "buy_vs_peak", "ratio_sei", "cross_flag", "sell_chg_oku"]
 JP = ["コード", "名称", "市場", "スコア", "判定", "位置づけ", "信用倍率", "買い残(億円)", "売り残(億円)", "信用残合計(億円)",
       "株価", "25日線", "50日線", "75日線", "100日線", "200日線", "高値からの月数",
       "買い残変化(%)", "買い残の動き", "回転日数", "回転", "半年期限接近", "長期GC数(0-3)", "DC接近", "スコアv2", "判定v2",
-      "買い残ピーク比(%)", "制度信用倍率"]
+      "買い残ピーク比(%)", "制度信用倍率", "クロス疑い", "売り残増減(億円)"]
 
 def norm(df):
     df = df.copy()
@@ -246,7 +264,7 @@ def summarize(fw, col):
 
 def flag_summary(fw):
     rows = []
-    for col in ["買い残の動き", "回転", "半年期限接近", "DC接近", "長期GC数", "買い残ピーク帯", "制度信用倍率帯"]:
+    for col in ["買い残の動き", "回転", "半年期限接近", "DC接近", "長期GC数", "買い残ピーク帯", "制度信用倍率帯", "クロス疑い"]:
         for v, g in fw.groupby(col):
             rows.append({"フラグ": col, "値": v, **agg(g)})
     return pd.DataFrame(rows)
@@ -273,6 +291,15 @@ def process(parsed, prices, bench):
             df["buy_vs_peak"] = np.where(df.peak_buy_sh > 0, (df.buy_sh / df.peak_buy_sh - 1) * 100, np.nan)
         else:
             df["buy_vs_peak"] = np.nan
+        # クロス疑い: CROSS_WIN申込日前との売り残の比較（全銘柄で計算。合計の基準は sell_total と同じ）
+        prev_c = parsed[dates[i - CROSS_WIN]] if i >= CROSS_WIN else None
+        df = add_cross(df, prev_c)
+        if prev_c is not None:
+            cross_n = int(df.cross_flag.sum())
+            cross_inc = float(df.loc[df.cross_flag, "sell_chg_oku"].sum())
+            cross_adj = sell_total - cross_inc
+        else:
+            cross_n, cross_inc, cross_adj = None, None, None
         df = df[(df.buy_oku + df.sell_oku) >= FETCH_MIN].reset_index(drop=True)
         ts = pd.Timestamp(date)
         rows = []
@@ -290,18 +317,20 @@ def process(parsed, prices, bench):
         logs.append(dict(日付=date, 売り残億円=round(sell_total), 買い残億円=round(buy_total), 倍率=round(buy_total / sell_total, 2),
                          買い候補_需給改善型=int(vc.get("買い候補（需給改善型）", 0)), 買い候補_勢い型=int(vc.get("買い候補（勢い型）", 0)),
                          買い候補_中間=int(vc.get("買い候補（中間）", 0)), 回避=int(vc.get("回避・戻り売り", 0)),
-                         買い候補_v2=int((res.verdict_v2 == "買い候補").sum())))
+                         買い候補_v2=int((res.verdict_v2 == "買い候補").sum()),
+                         クロス疑い銘柄数=cross_n, クロス疑い増分億円=(round(cross_inc) if cross_inc is not None else None),
+                         調整後売り残億円=(round(cross_adj) if cross_adj is not None else None)))
         for r in res[res.verdict != "対象外（信用残小）"].itertuples():
             f = forward(prices[r.code], ts, bench)
             if f:
                 fw_rows.append(dict(日付=date, コード=r.code, 名称=r.name, 判定=r.verdict, スコア=r.score, 判定v2=r.verdict_v2, スコアv2=r.score_v2,
                                     買い残の動き=r.buy_trend, 回転=r.turn_level, 半年期限接近=bool(r.deadline_near),
-                                    DC接近=bool(r.dc_near), 長期GC数=int(r.lt_gc),
+                                    DC接近=bool(r.dc_near), 長期GC数=int(r.lt_gc), クロス疑い=bool(r.cross_flag),
                                     買い残ピーク比=r.buy_vs_peak, 買い残ピーク帯=peak_band(r.buy_vs_peak),
                                     制度信用倍率=r.ratio_sei, 制度信用倍率帯=sei_band(r.ratio_sei), **f))
-        latest = (date, res, table, sell_total, buy_total, th, vc, len(df))
+        latest = (date, res, table, sell_total, buy_total, th, vc, len(df), (cross_n, cross_inc, cross_adj))
     if latest is None: sys.exit("結果を作れませんでした")
-    date, res, table, sell_total, buy_total, th, vc, nfetch = latest
+    date, res, table, sell_total, buy_total, th, vc, nfetch, cinfo = latest
     table.to_csv("result.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(logs).to_csv("history/summary_log.csv", index=False, encoding="utf-8-sig")
     # 年末の拾い候補ウォッチ（今は回避。投げ売りが出た後に再点検する銘柄）
@@ -315,6 +344,10 @@ def process(parsed, prices, bench):
         f.write("判定の内訳:\n" + vc.to_string() + "\n")
         f.write("判定v2の内訳:\n" + res.verdict_v2.value_counts().to_string() + "\n")
         f.write(f"年末の拾い候補ウォッチ: {len(wt)}銘柄 (history/watchlist_latest.csv)\n")
+        if cinfo[1] is not None:
+            f.write(f"クロス疑い(参考・判定には不使用): {cinfo[0]}銘柄 / {CROSS_WIN}申込日の売り残増分 {cinfo[1]:.0f}億円 / 調整後売り残 {cinfo[2]:.0f}億円\n")
+        else:
+            f.write(f"クロス疑い(参考・判定には不使用): 比較できる過去の申込日が足りません\n")
     if fw_rows:
         fw = pd.DataFrame(fw_rows)
         fw.round(2).to_csv("history/forward_detail.csv", index=False, encoding="utf-8-sig")
